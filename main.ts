@@ -19,7 +19,7 @@ const EMPTY = 2;
 // their trees are far larger, so they must fail fast and leave wall time
 // for the other instances of the set.
 const NODE_BUDGET_SMALL = 4000;
-const NODE_BUDGET_BIG = 400;
+const NODE_BUDGET_BIG = 200;
 const BIG_CELLS = 2500;const COUNT_CAP = 128;
 // Lines with at most this many placements get full lookahead: every
 // placement is tried with propagation, and the cells all survivors agree
