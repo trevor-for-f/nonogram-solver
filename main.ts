@@ -15,16 +15,20 @@ const FILLED = 1;
 const EMPTY = 2;
 
 // Deterministic per-puzzle search budget, counted in branch nodes (never by
-// wall clock, so two runs always agree). Puzzles that exhaust it are answered
-// with their best partial grid (unknown cells written as '.').
-const NODE_BUDGET = Number(process.env.MAKEFUN_NODES ?? 4000);
-const COUNT_CAP = 128;
+// wall clock, so two runs always agree). Big puzzles get a smaller budget:
+// their trees are far larger, so they must fail fast and leave wall time
+// for the other instances of the set.
+const NODE_BUDGET_SMALL = 4000;
+const NODE_BUDGET_BIG = 400;
+const BIG_CELLS = 2500;const COUNT_CAP = 128;
 // Lines with at most this many placements get full lookahead: every
 // placement is tried with propagation, and the cells all survivors agree
 // on are forced before any branching happens.
 const LOOKAHEAD_MAX = 8;
 // How many unknown cells of the picked line one probing round tries.
 const PROBE_LIMIT = 16;
+// Deterministic work cap for one trial propagation (probing / lookahead).
+const TRIAL_ANALYSES = 80;
 // Cap for placement-count arithmetic used by the branching heuristic.
 const FILL_CAP = 100000;
 
@@ -315,12 +319,24 @@ class Solver {
   p: Puzzle;
   grid: Int8Array;
   nodes = 0;
+  probeMs = 0;
+  // Deterministic node budget for this puzzle (small vs big, by size).
+  budget: number;
+  // How deep full probing runs inside the search (deeper = stronger but
+  // costlier per node; big puzzles keep it shallow to fail fast).
+  probeDepth: number;
   line = new Int8Array(0);
 
   constructor(p: Puzzle) {
     this.p = p;
     this.grid = new Int8Array(p.width * p.height);
     this.line = new Int8Array(Math.max(p.width, p.height));
+    const big = p.width * p.height > BIG_CELLS;
+    this.budget = big ? NODE_BUDGET_BIG : NODE_BUDGET_SMALL;
+    // Big puzzles skip in-search probing: a probeAll over ~4000 cells
+    // costs more than the search nodes it saves, and the set's wall budget
+    // (60 s for all ten) must hold on a slower sandbox too.
+    this.probeDepth = big ? 0 : 3;
   }
 
   get(r: number, c: number): number { return this.grid[r * this.p.width + c]!; }
@@ -346,9 +362,13 @@ class Solver {
   }
 
   /** Propagate constraints to a fixed point, starting from the given dirty
-   *  lines (null = all lines). Returns false on contradiction. */
-  propagate(seedRows: Uint8Array | null, seedCols: Uint8Array | null): boolean {
+   *  lines (null = all lines). Returns false on contradiction. maxAnalyses
+   *  caps the line analyses (deterministic work bound): stopping early
+   *  leaves a sound partial assignment, just less propagated. Trials pass
+   *  a cap so one cascading trial cannot eat the whole budget. */
+  propagate(seedRows: Uint8Array | null, seedCols: Uint8Array | null, maxAnalyses = Infinity): boolean {
     const { width, height, rows, cols } = this.p;
+    let analyses = 0;
     const queue: number[] = [];
     const inQueue = new Uint8Array(height + width);
     const push = (id: number): void => {
@@ -363,8 +383,10 @@ class Solver {
     }
     let head = 0;
     while (head < queue.length) {
+      if (analyses >= maxAnalyses) break; // work cap: sound partial state
       const id = queue[head++]!;
       inQueue[id] = 0;
+      analyses++;
       let cells: Int8Array;
       let clue: number[];
       let isRow: boolean;
@@ -447,7 +469,7 @@ class Solver {
         const tc = new Uint8Array(this.p.width);
         tr[r] = 1;
         tc[c] = 1;
-        if (!trial.propagate(tr, tc)) { forcedVal = v === FILLED ? EMPTY : FILLED; break; }
+        if (!trial.propagate(tr, tc, TRIAL_ANALYSES)) { forcedVal = v === FILLED ? EMPTY : FILLED; break; }
         let gained = 0;
         for (let i = 0; i < this.grid.length; i++) {
           if (this.grid[i] === UNKNOWN && trial.grid[i] !== UNKNOWN) gained++;
@@ -493,27 +515,42 @@ class Solver {
       const sc = new Uint8Array(this.p.width);
       if (pick.isRow) { for (let c = 0; c < this.p.width; c++) sc[c] = 1; }
       else { for (let r = 0; r < this.p.height; r++) sr[r] = 1; }
-      if (child.propagate(sr, sc)) survivors.push(child.grid);
+      if (child.propagate(sr, sc, TRIAL_ANALYSES)) survivors.push(child.grid);
       this.nodes = child.nodes;
-      if (this.nodes > NODE_BUDGET) return null;
+      // A trial budget is shared across the whole puzzle: stop the
+      // lookahead once this puzzle's node budget is spent.
+      if (this.nodes > this.budget) return null;
     }
     return survivors.length > 0 ? survivors : null;
   }
 
   /** Depth-first search with propagation and placement lookahead.
    *  Returns a solved grid or null. seedRows/seedCols are the lines to
-   *  propagate from (null = all). */
-  search(seedRows: Uint8Array | null, seedCols: Uint8Array | null): Int8Array | null {
+   *  propagate from (null = all). At shallow depth, one full probing round
+   *  runs per call: it prunes whole subtrees before they are branched on. */
+  search(seedRows: Uint8Array | null, seedCols: Uint8Array | null, depth = 0): Int8Array | null {
     let needPropagate = true;
     let sr = seedRows;
     let sc = seedCols;
+    let probedThisCall = false;
     for (;;) {
       if (needPropagate) {
         if (!this.propagate(sr, sc)) return null;
         needPropagate = false;
       }
       if (this.isSolved()) return this.grid.slice();
-      if (++this.nodes > NODE_BUDGET) return null;
+      if (depth >= 1 && depth <= this.probeDepth && !probedThisCall) {
+        probedThisCall = true;
+        if (this.probeAll() > 0) {
+          needPropagate = true;
+          sr = null;
+          sc = null;
+          continue;
+        }
+      }
+      // One counted step per loop turn: branching, lookahead and probing
+      // all share this puzzle's deterministic node budget.
+      if (++this.nodes > this.budget) return null;
       const pick = this.pickLine();
       if (pick === null) return this.isSolved() ? this.grid.slice() : null;
       if (pick.count === 0) return null;
@@ -624,10 +661,11 @@ class Solver {
           const child = new Solver(this.p);
           child.grid = g.slice();
           child.nodes = this.nodes;
-          const solved = child.search(new Uint8Array(this.p.height), new Uint8Array(this.p.width));
+          const solved = child.search(new Uint8Array(this.p.height), new Uint8Array(this.p.width), depth + 1);
           this.nodes = child.nodes;
           if (solved !== null) return solved;
-          if (this.nodes > NODE_BUDGET) return null;
+          // Stop branching over survivors once the budget is spent.
+          if (this.nodes > this.budget) return null;
         }
         return null;
       }
@@ -656,12 +694,15 @@ class Solver {
         sc = seeds.sc;
         continue;
       }
-      // Nothing forced by probing: branch on the best probed cell (fall
-      // back to the most balanced unknown cell when probing tried none).
-      const bestCell = probed.best ?? (positions[0] ?? null);
+      // Nothing forced by probing: branch on the most balanced unknown cell
+      // (unknownPos is sorted most-balanced first), trying the majority
+      // value first: with many solutions, the likeliest value finds one
+      // fastest, while probing above already did the fail-first work.
+      const bestCell = positions[0] ?? null;
       if (bestCell === null) return null;
       const [br, bc] = bestCell;
-      const order = probed.bestFirst === FILLED ? [FILLED, EMPTY] : [EMPTY, FILLED];
+      const pos0 = pick.isRow ? bc : br;
+      const order = fill[pos0]! * 2 >= total ? [FILLED, EMPTY] : [EMPTY, FILLED];
       for (const v of order) {
         const child = new Solver(this.p);
         child.grid = this.grid.slice();
@@ -671,10 +712,11 @@ class Solver {
         const cc = new Uint8Array(this.p.width);
         cr[br] = 1;
         cc[bc] = 1;
-        const solved = child.search(cr, cc);
+        const solved = child.search(cr, cc, depth + 1);
         this.nodes = child.nodes;
         if (solved !== null) return solved;
-        if (this.nodes > NODE_BUDGET) return null;
+        // Stop the cell branch once the budget is spent.
+        if (this.nodes > this.budget) return null;
       }
       return null;
     }
@@ -697,7 +739,7 @@ class Solver {
           const tc = new Uint8Array(width);
           tr[r] = 1;
           tc[c] = 1;
-          if (!trial.propagate(tr, tc)) {
+          if (!trial.propagate(tr, tc, TRIAL_ANALYSES)) {
             this.set(r, c, v === FILLED ? EMPTY : FILLED);
             forcedCount++;
             break;
@@ -711,11 +753,13 @@ class Solver {
   solve(): Int8Array {
     // Root probing rounds: cheap, strong inference that often collapses
     // the puzzle before any branching. Deterministic round cap.
+    const tProbe0 = Date.now();
     for (let round = 0; round < 4; round++) {
       if (!this.propagate(null, null)) break;
       if (this.isSolved()) return this.grid.slice();
       if (this.probeAll() === 0) break;
     }
+    if (DEBUG) this.probeMs = Date.now() - tProbe0;
     const solved = this.search(null, null);
     return solved ?? this.grid;
   }
@@ -740,7 +784,7 @@ for (const id of readdirSync(I).sort()) {
   const grid = solver.solve();
   if (DEBUG) {
     const unknown = grid.reduce((a, v) => a + (v === UNKNOWN ? 1 : 0), 0);
-    process.stderr.write(`${id}: ${puzzle.width}x${puzzle.height} nodes=${solver.nodes} unknown=${unknown} ms=${Date.now() - t0} analyse=${statAnalyse} count=${statCount} enumRec=${statEnumRec} enumOut=${statEnumOut} look=${statLook} lookSingle=${statLookSingle} lookForced=${statLookForced} lookBranch=${statLookBranch} pickBuckets<=2,4,8,16,32,>32=[${[...statPickBuckets].join(',')}]\n`);
+    process.stderr.write(`${id}: ${puzzle.width}x${puzzle.height} nodes=${solver.nodes} unknown=${unknown} ms=${Date.now() - t0} probeMs=${solver.probeMs} analyse=${statAnalyse} count=${statCount} enumRec=${statEnumRec} enumOut=${statEnumOut} look=${statLook} lookSingle=${statLookSingle} lookForced=${statLookForced} lookBranch=${statLookBranch} pickBuckets<=2,4,8,16,32,>32=[${[...statPickBuckets].join(',')}]\n`);
   }
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, grid));
